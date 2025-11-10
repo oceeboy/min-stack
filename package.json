@@ -4,8 +4,12 @@
   "description": "Experimental Self-contained full-stack JavaScript framework with WebSockets, Security, and Monitoring this project has not yet been deployed it works locally as intended for development purposes as ongoing work will be done to enhance deployment features",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node dev.js",
+    "start": "node server-manager.js start",
+    "start:force": "node server-manager.js start --force",
+    "stop": "node server-manager.js kill 4123",
+    "restart": "node server-manager.js restart",
+    "status": "node server-manager.js status",
+    "dev": "NODE_ENV=development node dev.js",
     "build": "node build.js",
     "deploy": "node deploy.js",
     "deploy:cpanel": "node deploy.js cpanel",
@@ -14,7 +18,9 @@
     "ts:compile": "node compile-ts.js",
     "ts:watch": "node -e \"const TypeScript = require('./core/typescript'); const compiler = new TypeScript(); compiler.watch('./src', './dist');\"",
     "test": "node test.js",
-    "prod": "NODE_ENV=production node server.js"
+    "test:security": "node test-security-enhancements.js",
+    "prod": "NODE_ENV=production node server.js",
+    "server:legacy": "node server.js"
   },
   "keywords": [
     "fullstack",

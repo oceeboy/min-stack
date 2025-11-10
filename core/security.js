@@ -154,6 +154,336 @@ class Validator {
   }
 }
 
+class Security {
+  constructor(options = {}) {
+    this.rateLimits = new Map();
+    this.csrfTokens = new Map();
+    this.sessionSecret =
+      options.sessionSecret || crypto.randomBytes(32).toString('hex');
+    this.rateLimit = options.rateLimit || {
+      windowMs: 15 * 60 * 1000,
+      max: 100,
+      blockDurationMs: 60 * 1000, // cooldown period when limit is exceeded (default 60s)
+    };
+    // Ensure blockDurationMs exists even if a partial config is provided
+    if (!this.rateLimit.blockDurationMs)
+      this.rateLimit.blockDurationMs = 60 * 1000;
+
+    // Track temporary blocks per IP
+    this.rateLimitBlocks = new Map();
+  }
+
+  // Rate limiting middleware for api endpoints only eg: /api/* so if not api, skip
+  rateLimitMiddleware(req, res, next) {
+    // Apply rate limiting only to API endpoints to avoid throttling normal views
+    if (!req.url.startsWith('/api/')) {
+      return next();
+    }
+
+    const now = Date.now();
+
+    // Prefer X-Forwarded-For when behind proxies, fall back to remote address
+    const xff = req.headers && req.headers['x-forwarded-for'];
+    const forwardedIp = Array.isArray(xff)
+      ? xff[0]
+      : (xff || '').split(',')[0].trim();
+    const clientIp =
+      forwardedIp ||
+      (req.socket && req.socket.remoteAddress) ||
+      (req.connection && req.connection.remoteAddress) ||
+      'unknown';
+
+    const windowMs = this.rateLimit.windowMs;
+    const max = this.rateLimit.max;
+    const blockDurationMs = this.rateLimit.blockDurationMs;
+
+    const windowStart = now - windowMs;
+
+    // If currently blocked, enforce cooldown with informative headers
+    const blockedUntil = this.rateLimitBlocks.get(clientIp);
+    if (blockedUntil && now < blockedUntil) {
+      const retryAfterSec = Math.ceil((blockedUntil - now) / 1000);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(max));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('X-RateLimit-Reset', String(retryAfterSec));
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: 'Too many requests',
+          retryAfterSeconds: retryAfterSec,
+        }),
+      );
+      return;
+    }
+    // Cleanup expired block if any
+    if (blockedUntil && now >= blockedUntil) {
+      this.rateLimitBlocks.delete(clientIp);
+    }
+
+    // Clean old entries in current window for all IPs
+    for (const [ip, requests] of this.rateLimits) {
+      this.rateLimits.set(
+        ip,
+        requests.filter((time) => time > windowStart),
+      );
+    }
+
+    const requests = (this.rateLimits.get(clientIp) || []).filter(
+      (t) => t > windowStart,
+    );
+    this.rateLimits.set(clientIp, requests);
+
+    // If over the limit, start cooldown block
+    if (requests.length >= max) {
+      const until = now + blockDurationMs;
+      this.rateLimitBlocks.set(clientIp, until);
+
+      const retryAfterSec = Math.ceil(blockDurationMs / 1000);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(max));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('X-RateLimit-Reset', String(retryAfterSec));
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: 'Too many requests',
+          retryAfterSeconds: retryAfterSec,
+        }),
+      );
+      return;
+    }
+
+    // Record current request
+    requests.push(now);
+    this.rateLimits.set(clientIp, requests);
+
+    // Helpful headers for clients
+    const oldest = requests[0] || now;
+    const resetMs = Math.max(0, windowMs - (now - oldest));
+    const resetSec = Math.ceil(resetMs / 1000);
+    const remaining = Math.max(0, max - requests.length);
+
+    res.setHeader('X-RateLimit-Limit', String(max));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(resetSec));
+
+    next();
+  }
+
+  // CSRF protection
+  generateCSRFToken() {
+    const token = crypto.randomBytes(32).toString('hex');
+    this.csrfTokens.set(token, Date.now() + 3600000); // 1 hour expiry
+    return token;
+  }
+
+  validateCSRFToken(token) {
+    const expiry = this.csrfTokens.get(token);
+    if (!expiry || Date.now() > expiry) {
+      this.csrfTokens.delete(token);
+      return false;
+    }
+    return true;
+  }
+
+  // Input sanitization
+  sanitizeInput(input, type = 'string') {
+    if (typeof input !== 'string') return input;
+
+    switch (type) {
+      case 'html':
+        return input
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#x27;')
+          .replace(/\//g, '&#x2F;');
+
+      case 'sql':
+        return input.replace(/['";\\]/g, '');
+
+      case 'email':
+        return input
+          .toLowerCase()
+          .trim()
+          .replace(/[^a-zA-Z0-9@._-]/g, '');
+
+      default:
+        return input.trim();
+    }
+  }
+
+  // Security headers middleware this is the function that adds security headers to HTTP responses
+  securityHeaders(req, res, next) {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+    // Enhanced CSP to allow Tailwind CSS CDN and inline styles
+    // this is necessary for Tailwind CSS to function properly
+    // any inline styles/scripts should be used cautiously
+    /**
+     * this Content Security Policy (CSP) allows:
+     * - 'self' for default sources, ensuring resources are loaded from the same origin.
+     * - 'unsafe-inline' for scripts and styles, which is necessary for Tailwind CSS to function properly.
+     *   However, using 'unsafe-inline' can expose the application to XSS attacks, so it should be used cautiously.
+     * - Specific trusted CDNs (cdn.tailwindcss.com, cdn.jsdelivr.net, unpkg.com) for loading external scripts and styles.
+     * - Data URIs for fonts and images to allow embedding small resources directly within the HTML or CSS.
+     * - HTTPS for images to ensure secure loading of image resources.
+     * - WebSocket protocols (ws:, wss:) for real-time communication needs.
+     * - you must ensure that any inline scripts or styles are safe and do not introduce vulnerabilities.
+     * - for your production environment, consider using nonce-based or hash-based CSP for inline scripts/styles to enhance security.
+     */
+    const csp = [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com",
+      "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      "img-src 'self' data: https:",
+      "connect-src 'self' ws: wss:",
+    ].join('; ');
+
+    res.setHeader('Content-Security-Policy', csp);
+    next();
+  }
+
+  // Password hashing (simple implementation)
+  hashPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto
+      .pbkdf2Sync(password, salt, 10000, 64, 'sha512')
+      .toString('hex');
+    return `${salt}:${hash}`;
+  }
+
+  verifyPassword(password, storedHash) {
+    const [salt, hash] = storedHash.split(':');
+    const verifyHash = crypto
+      .pbkdf2Sync(password, salt, 10000, 64, 'sha512')
+      .toString('hex');
+    return hash === verifyHash;
+  }
+
+  // JWT-like token generation (simplified)
+  generateToken(payload) {
+    const header = { alg: 'HS256', typ: 'JWT' };
+    const encodedHeader = Buffer.from(JSON.stringify(header)).toString(
+      'base64url',
+    );
+    const encodedPayload = Buffer.from(JSON.stringify(payload)).toString(
+      'base64url',
+    );
+
+    const signature = crypto
+      .createHmac('sha256', this.sessionSecret)
+      .update(`${encodedHeader}.${encodedPayload}`)
+      .digest('base64url');
+
+    return `${encodedHeader}.${encodedPayload}.${signature}`;
+  }
+
+  verifyToken(token) {
+    try {
+      const [header, payload, signature] = token.split('.');
+
+      const expectedSignature = crypto
+        .createHmac('sha256', this.sessionSecret)
+        .update(`${header}.${payload}`)
+        .digest('base64url');
+
+      if (signature !== expectedSignature) {
+        return null;
+      }
+
+      return JSON.parse(Buffer.from(payload, 'base64url').toString());
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // Static server management utilities
+  static async checkPortAvailability(port, host = 'localhost') {
+    return new Promise((resolve) => {
+      const net = require('net');
+      const tester = net.createServer();
+
+      tester.once('error', () => {
+        resolve(false); // Port is in use
+      });
+
+      tester.once('listening', () => {
+        tester.close(() => {
+          resolve(true); // Port is available
+        });
+      });
+
+      tester.listen(port, host);
+    });
+  }
+
+  static async findAvailablePort(
+    startPort,
+    endPort = startPort + 10,
+    host = 'localhost',
+  ) {
+    for (let port = startPort; port <= endPort; port++) {
+      const isAvailable = await this.checkPortAvailability(port, host);
+      if (isAvailable) {
+        return port;
+      }
+    }
+    throw new Error(
+      `No available ports found in range ${startPort}-${endPort}`,
+    );
+  }
+
+  static async killProcessOnPort(port) {
+    return new Promise((resolve, reject) => {
+      const { exec } = require('child_process');
+
+      // Find process using the port
+      exec(`lsof -ti:${port}`, (error, stdout) => {
+        if (error) {
+          resolve(false); // No process found or command failed
+          return;
+        }
+
+        const pids = stdout.trim().split('\n').filter(Boolean);
+
+        if (pids.length === 0) {
+          resolve(false);
+          return;
+        }
+
+        // Kill the processes
+        exec(`kill -9 ${pids.join(' ')}`, (killError) => {
+          if (killError) {
+            reject(new Error(`Failed to kill processes: ${killError.message}`));
+          } else {
+            console.log(`🔪 Killed ${pids.length} process(es) on port ${port}`);
+            resolve(true);
+          }
+        });
+      });
+    });
+  }
+
+  static getProcessInfo() {
+    return {
+      pid: process.pid,
+      memory: process.memoryUsage(),
+      uptime: process.uptime(),
+      version: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      loadAverage: process.loadavg ? process.loadavg() : null,
+    };
+  }
+}
+
 // Enhanced Authentication System
 class AuthSystem {
   constructor() {
@@ -466,406 +796,11 @@ class FileUploadSecurity {
   }
 }
 
-// Security class
-class Security {
-  constructor(options = {}) {
-    this.rateLimits = new Map();
-    this.csrfTokens = new Map();
-    this.sessionSecret =
-      options.sessionSecret || crypto.randomBytes(32).toString('hex');
-    this.rateLimit = options.rateLimit || {
-      windowMs: 15 * 60 * 1000,
-      max: 100,
-    };
-
-    // Initialize new security components
-    this.auth = new AuthSystem();
-    this.validator = Validator;
-    this.fileUpload = FileUploadSecurity;
-
-    // Enhanced security options
-    this.securityLevel = options.securityLevel || 'medium'; // low, medium, high
-    this.enableSessionValidation = options.enableSessionValidation !== false;
-    this.enableIPValidation = options.enableIPValidation || false;
-    this.auditLog = [];
-    this.maxAuditLogSize = options.maxAuditLogSize || 1000;
-  }
-
-  // Enhanced rate limiting with different limits per endpoint
-  rateLimitMiddleware(req, res, next) {
-    const clientIp =
-      req.connection.remoteAddress ||
-      req.socket.remoteAddress ||
-      req.headers['x-forwarded-for']?.split(',')[0] ||
-      'unknown';
-    const now = Date.now();
-    const windowStart = now - this.rateLimit.windowMs;
-
-    // Get endpoint-specific limits
-    const endpoint = req.url.split('?')[0];
-    const limits = this.getEndpointLimits(endpoint);
-
-    // Clean old entries
-    for (const [ip, requests] of this.rateLimits) {
-      this.rateLimits.set(
-        ip,
-        requests.filter((time) => time > windowStart),
-      );
-    }
-
-    // Check current IP
-    const requests = this.rateLimits.get(clientIp) || [];
-
-    if (requests.length >= limits.max) {
-      this.logSecurityEvent('rate_limit_exceeded', {
-        ip: clientIp,
-        endpoint,
-        requestCount: requests.length,
-        userAgent: req.headers['user-agent'],
-      });
-
-      res.writeHead(429, {
-        'Content-Type': 'application/json',
-        'Retry-After': Math.ceil(this.rateLimit.windowMs / 1000),
-      });
-      res.end(
-        JSON.stringify({
-          error: 'Too many requests',
-          retryAfter: Math.ceil(this.rateLimit.windowMs / 1000),
-        }),
-      );
-      return;
-    }
-
-    // Add current request
-    requests.push(now);
-    this.rateLimits.set(clientIp, requests);
-
-    // Add remaining requests to response headers
-    res.setHeader('X-RateLimit-Limit', limits.max);
-    res.setHeader('X-RateLimit-Remaining', limits.max - requests.length);
-    res.setHeader(
-      'X-RateLimit-Reset',
-      Math.ceil((windowStart + this.rateLimit.windowMs) / 1000),
-    );
-
-    next();
-  }
-
-  // Get endpoint-specific rate limits
-  getEndpointLimits(endpoint) {
-    const strictLimits = {
-      '/api/auth/login': { max: 5, windowMs: 15 * 60 * 1000 }, // 5 per 15 min
-      '/api/auth/register': { max: 3, windowMs: 60 * 60 * 1000 }, // 3 per hour
-      '/api/upload': { max: 10, windowMs: 60 * 1000 }, // 10 per minute
-    };
-
-    return strictLimits[endpoint] || this.rateLimit;
-  }
-
-  // CSRF protection
-  generateCSRFToken() {
-    const token = crypto.randomBytes(32).toString('hex');
-    this.csrfTokens.set(token, Date.now() + 3600000); // 1 hour expiry
-    return token;
-  }
-
-  validateCSRFToken(token) {
-    const expiry = this.csrfTokens.get(token);
-    if (!expiry || Date.now() > expiry) {
-      this.csrfTokens.delete(token);
-      return false;
-    }
-    return true;
-  }
-
-  // Enhanced input sanitization with audit logging
-  sanitizeInput(input, type = 'string', options = {}) {
-    if (typeof input !== 'string') return input;
-
-    const originalInput = input;
-    let sanitized;
-
-    switch (type) {
-      case 'html':
-        sanitized = input
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;')
-          .replace(/'/g, '&#x27;')
-          .replace(/\//g, '&#x2F;');
-        break;
-
-      case 'sql':
-        sanitized = input.replace(/['";\\]/g, '');
-        break;
-
-      case 'email':
-        sanitized = input
-          .toLowerCase()
-          .trim()
-          .replace(/[^a-zA-Z0-9@._-]/g, '');
-        break;
-
-      case 'strict':
-        sanitized = input.replace(/[^a-zA-Z0-9\s]/g, '');
-        break;
-
-      default:
-        sanitized = input.trim();
-    }
-
-    // Log potential security issues
-    if (originalInput !== sanitized && options.logSanitization) {
-      this.logSecurityEvent('input_sanitized', {
-        type,
-        original: originalInput.substring(0, 100),
-        sanitized: sanitized.substring(0, 100),
-        removed: originalInput.length - sanitized.length,
-      });
-    }
-
-    return sanitized;
-  }
-
-  // Enhanced security headers with configurable CSP
-  securityHeaders(req, res, next) {
-    // Basic security headers
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('X-Powered-By', ''); // Remove server fingerprinting
-
-    // Security headers based on security level
-    if (this.securityLevel === 'high') {
-      res.setHeader(
-        'Strict-Transport-Security',
-        'max-age=31536000; includeSubDomains; preload',
-      );
-      res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
-    }
-
-    // Enhanced CSP with nonce support
-    const nonce = crypto.randomBytes(16).toString('base64');
-    req.nonce = nonce; // Make available to templates
-
-    const csp = this.buildCSP(nonce);
-    res.setHeader('Content-Security-Policy', csp);
-
-    next();
-  }
-
-  // Build Content Security Policy based on configuration
-  buildCSP(nonce) {
-    const baseCSP = [
-      "default-src 'self'",
-      `script-src 'self' 'nonce-${nonce}' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com`,
-      `style-src 'self' 'nonce-${nonce}' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com`,
-      "font-src 'self' data: https://fonts.gstatic.com",
-      "img-src 'self' data: https:",
-      "connect-src 'self' ws: wss:",
-    ];
-
-    if (this.securityLevel === 'high') {
-      // Stricter CSP for high security
-      baseCSP.push("object-src 'none'");
-      baseCSP.push("base-uri 'self'");
-      baseCSP.push("form-action 'self'");
-    }
-
-    return baseCSP.join('; ');
-  }
-
-  // Enhanced password hashing with async support
-  async hashPasswordAsync(password) {
-    return await this.auth.hashPassword(password);
-  }
-
-  async verifyPasswordAsync(password, storedHash) {
-    return await this.auth.verifyPassword(password, storedHash);
-  }
-
-  // Session management
-  createUserSession(userId, userInfo, req) {
-    const sessionInfo = {
-      ...userInfo,
-      ipAddress: req.connection.remoteAddress || req.socket.remoteAddress,
-      userAgent: req.headers['user-agent'],
-    };
-
-    const sessionId = this.auth.createSession(userId, sessionInfo);
-
-    this.logSecurityEvent('session_created', {
-      userId,
-      sessionId: sessionId.substring(0, 8) + '...',
-      ipAddress: sessionInfo.ipAddress,
-    });
-
-    return sessionId;
-  }
-
-  validateUserSession(sessionId, req) {
-    const ipAddress = req.connection.remoteAddress || req.socket.remoteAddress;
-    return this.auth.validateSession(
-      sessionId,
-      this.enableIPValidation ? ipAddress : null,
-    );
-  }
-
-  // Audit logging
-  logSecurityEvent(eventType, details = {}) {
-    const event = {
-      timestamp: new Date().toISOString(),
-      type: eventType,
-      details,
-      severity: this.getEventSeverity(eventType),
-    };
-
-    this.auditLog.push(event);
-
-    // Keep log size manageable
-    if (this.auditLog.length > this.maxAuditLogSize) {
-      this.auditLog.shift();
-    }
-
-    // Log high severity events to console
-    if (event.severity === 'high') {
-      console.warn(`[SECURITY] ${eventType}:`, details);
-    }
-  }
-
-  getEventSeverity(eventType) {
-    const highSeverity = [
-      'rate_limit_exceeded',
-      'suspicious_input_detected',
-      'failed_authentication',
-      'session_hijacking_attempt',
-    ];
-
-    const mediumSeverity = [
-      'input_sanitized',
-      'csrf_token_invalid',
-      'file_upload_rejected',
-    ];
-
-    if (highSeverity.includes(eventType)) return 'high';
-    if (mediumSeverity.includes(eventType)) return 'medium';
-    return 'low';
-  }
-
-  // Get security audit report
-  getSecurityReport(hours = 24) {
-    const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
-    const recentEvents = this.auditLog.filter(
-      (event) => event.timestamp > since,
-    );
-
-    const summary = {
-      totalEvents: recentEvents.length,
-      highSeverity: recentEvents.filter((e) => e.severity === 'high').length,
-      mediumSeverity: recentEvents.filter((e) => e.severity === 'medium')
-        .length,
-      lowSeverity: recentEvents.filter((e) => e.severity === 'low').length,
-      eventTypes: {},
-      timeRange: { since, until: new Date().toISOString() },
-    };
-
-    // Count events by type
-    recentEvents.forEach((event) => {
-      summary.eventTypes[event.type] =
-        (summary.eventTypes[event.type] || 0) + 1;
-    });
-
-    return {
-      summary,
-      events: recentEvents.slice(-50), // Last 50 events
-    };
-  }
-
-  // Input validation middleware
-  validateInput(schema) {
-    return (req, res, next) => {
-      const validation = this.validator.validateSchema(req.body || {}, schema);
-
-      if (!validation.valid) {
-        this.logSecurityEvent('input_validation_failed', {
-          errors: validation.errors,
-          endpoint: req.url,
-        });
-
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            error: 'Invalid input',
-            details: validation.errors,
-          }),
-        );
-        return;
-      }
-
-      // Replace req.body with sanitized data
-      req.body = validation.sanitized;
-      req.validationResult = validation;
-
-      next();
-    };
-  }
-
-  // Password hashing (simple implementation)
-  hashPassword(password) {
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = crypto
-      .pbkdf2Sync(password, salt, 10000, 64, 'sha512')
-      .toString('hex');
-    return `${salt}:${hash}`;
-  }
-
-  verifyPassword(password, storedHash) {
-    const [salt, hash] = storedHash.split(':');
-    const verifyHash = crypto
-      .pbkdf2Sync(password, salt, 10000, 64, 'sha512')
-      .toString('hex');
-    return hash === verifyHash;
-  }
-
-  // JWT-like token generation (simplified)
-  generateToken(payload) {
-    const header = { alg: 'HS256', typ: 'JWT' };
-    const encodedHeader = Buffer.from(JSON.stringify(header)).toString(
-      'base64url',
-    );
-    const encodedPayload = Buffer.from(JSON.stringify(payload)).toString(
-      'base64url',
-    );
-
-    const signature = crypto
-      .createHmac('sha256', this.sessionSecret)
-      .update(`${encodedHeader}.${encodedPayload}`)
-      .digest('base64url');
-
-    return `${encodedHeader}.${encodedPayload}.${signature}`;
-  }
-
-  verifyToken(token) {
-    try {
-      const [header, payload, signature] = token.split('.');
-
-      const expectedSignature = crypto
-        .createHmac('sha256', this.sessionSecret)
-        .update(`${header}.${payload}`)
-        .digest('base64url');
-
-      if (signature !== expectedSignature) {
-        return null;
-      }
-
-      return JSON.parse(Buffer.from(payload, 'base64url').toString());
-    } catch (error) {
-      return null;
-    }
-  }
-}
-
-module.exports = { Security, Validator, AuthSystem, FileUploadSecurity };
+module.exports = {
+  Security,
+  Validator,
+  AuthSystem,
+  FileUploadSecurity,
+};
+
+module.exports = Security;

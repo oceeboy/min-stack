@@ -519,7 +519,7 @@ router.get('/chat', (req, res) => {
             
             function connectWebSocket() {
                 try {
-                    ws = new WebSocket('ws://localhost:8080');
+                    ws = new WebSocket('ws://localhost:35730');
                     
                     ws.onopen = () => {
                         console.log('WebSocket connected');
@@ -1231,19 +1231,76 @@ process.on('unhandledRejection', (reason, promise) => {
 const PORT = process.env.PORT || 4123;
 const WS_PORT = process.env.WS_PORT || 8080;
 
-server.listen(PORT, () => {
-  console.log(`🚀 Min FullStack Framework running on http://localhost:${PORT}`);
-  console.log(`🌐 WebSocket server on ws://localhost:${WS_PORT}`);
-  console.log(`📁 Static files: /assets`);
-  console.log(`🔗 API endpoints: /api/*`);
-  console.log(`📊 Admin: /admin`);
-  console.log(`💬 Real-time chat: /chat`);
-  console.log(`❤️  Health check: /health`);
-  console.log(`📈 Metrics: /metrics`);
-  console.log(`⏰ Cron jobs scheduled: ${cron.list().length}`);
-  console.log(`🔒 Security features enabled`);
-  console.log(`📊 Performance monitoring active`);
+// Enhanced server startup with port conflict resolution
+function startServer(port, retries = 3) {
+  server.listen(port, () => {
+    console.log(
+      `🚀 Min FullStack Framework running on http://localhost:${port}`,
+    );
+    console.log(`🌐 WebSocket server on ws://localhost:${WS_PORT}`);
+    console.log(`📁 Static files: /assets`);
+    console.log(`🔗 API endpoints: /api/*`);
+    console.log(`📊 Admin: /admin`);
+    console.log(`💬 Real-time chat: /chat`);
+    console.log(`❤️  Health check: /health`);
+    console.log(`📈 Metrics: /metrics`);
+    console.log(`🎨 Tailwind test: /test-tailwind`);
+    console.log(`⏰ Cron jobs scheduled: ${cron.list().length}`);
+    console.log(`🔒 Security features enabled`);
+    console.log(`📊 Performance monitoring active`);
+    console.log(
+      `\n✅ Server started successfully! Visit http://localhost:${port}`,
+    );
+  });
+
+  server.on('error', (error) => {
+    if (error.code === 'EADDRINUSE') {
+      console.log(`⚠️  Port ${port} is already in use.`);
+
+      if (retries > 0) {
+        const newPort = port + 1;
+        console.log(`🔄 Trying port ${newPort}... (${retries} retries left)`);
+        server.close();
+        setTimeout(() => {
+          startServer(newPort, retries - 1);
+        }, 1000);
+      } else {
+        console.error(
+          `❌ Could not find an available port after multiple attempts.`,
+        );
+        console.error(
+          `💡 Try manually killing processes: pkill -f "node server.js"`,
+        );
+        console.error(`💡 Or check what's using the port: lsof -i :${PORT}`);
+        process.exit(1);
+      }
+    } else {
+      console.error('❌ Server error:', error);
+      monitor.trackError(error, { type: 'server_error' });
+      process.exit(1);
+    }
+  });
+}
+
+// Graceful shutdown handling
+process.on('SIGTERM', () => {
+  console.log('\n🛑 SIGTERM received. Gracefully shutting down...');
+  server.close(() => {
+    console.log('✅ Server closed gracefully');
+    process.exit(0);
+  });
 });
+
+process.on('SIGINT', () => {
+  console.log('\n🛑 SIGINT received (Ctrl+C). Gracefully shutting down...');
+  server.close(() => {
+    console.log('✅ Server closed gracefully');
+    process.exit(0);
+  });
+});
+
+// Start the server with enhanced error handling
+startServer(PORT);
 
 // Development mode enhancements
 if (process.env.DEV_MODE === 'true') {
