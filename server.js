@@ -1,6 +1,7 @@
 const http = require('http');
 const path = require('path');
 const url = require('url');
+const crypto = require('crypto');
 
 // Import our custom framework modules
 const Router = require('./core/router');
@@ -11,6 +12,16 @@ const TypeScriptCompiler = require('./core/typescript');
 const Security = require('./core/security');
 const { WebSocketServer } = require('./core/websocket');
 const Monitor = require('./core/monitor');
+const JWT = require('./core/jwt');
+
+if (!process.env.JWT_SECRET) {
+  console.warn(
+    '[WARN] JWT_SECRET not set. Using ephemeral dev secret. Set JWT_SECRET in your environment for production.',
+  );
+  process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
+}
+
+const JWT_SECRET = process.env.JWT_SECRET || 'default_dev_secret';
 
 // Initialize framework components
 const router = new Router();
@@ -20,6 +31,7 @@ const cron = new CronJob();
 const typescript = new TypeScriptCompiler({ outDir: './dist' });
 const security = new Security({ sessionSecret: process.env.SESSION_SECRET });
 const monitor = new Monitor({ logFile: './logs/access.log' });
+const jwt = new JWT(JWT_SECRET, { algorithm: 'HS512' });
 
 // WebSocket server for real-time features
 const wsServer = new WebSocketServer();
@@ -415,9 +427,18 @@ router.post('/api/auth/login', (req, res) => {
 
   // Simple demo auth (replace with real user lookup)
   if (username === 'admin' && password === 'password') {
-    const token = security.generateToken({ username, role: 'admin' });
+    // const token = security.generateToken({ username, role: 'admin' });
+
+    const user = { _id: '123', username: 'admin', email: 'admin@example.com' };
+
+    const token = jwt.sign(
+      { uid: '123' },
+
+      { expiresIn: '2h', issuer: 'minfs', audience: 'web' },
+    );
+
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ token, user: { username, role: 'admin' } }));
+    res.end(JSON.stringify({ token, user }));
   } else {
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Invalid credentials' }));
@@ -426,7 +447,26 @@ router.post('/api/auth/login', (req, res) => {
 
 router.get('/api/auth/verify', (req, res) => {
   const token = req.headers.authorization?.replace('Bearer ', '');
-  const payload = security.verifyToken(token);
+  if (!token) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ valid: false, error: 'No token provided' }));
+    return;
+  }
+  // const payload = security.verifyToken(token);
+
+  const payload = jwt.verify(token, {
+    algorithms: ['HS512'],
+    issuer: 'minfs',
+    audience: 'web',
+    clockTolerance: 5,
+  });
+
+  // const payload = jwt.verifyToken(token);
+  if (!payload) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ valid: false, error: 'Invalid token' }));
+    return;
+  }
 
   if (payload) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
