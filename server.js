@@ -409,7 +409,7 @@ router.get('/api/report', (req, res) => {
   res.end(JSON.stringify(report));
 });
 
-// Authentication endpoints
+// Authentication endpoints demo
 router.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body;
 

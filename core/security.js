@@ -796,11 +796,171 @@ class FileUploadSecurity {
   }
 }
 
+// Storage set local storage export
+// Replaced with a Zustand-like store implementation
+class Storage {
+  // Minimal, dependency-free Zustand-style store
+  // API:
+  // - getState(): object
+  // - setState(partial | (state) => partial, replace = false)
+  // - subscribe(listener): () => unsubscribe
+  // - subscribeWithSelector(selector, listener, equalityFn?)
+  // - destroy()
+  // Back-compat helpers:
+  // - setItem(key, value)
+  // - getItem(key)
+  // - removeItem(key)
+  // - clear()
+
+  constructor(initialState = {}, options = {}) {
+    this.state = { ...initialState };
+    this.listeners = new Set();
+
+    // options: { equals?, persist?: { key, storage, serialize?, deserialize? } }
+    this.equals = options.equals || ((a, b) => a === b);
+
+    this.persist = options.persist || null;
+    if (this.persist && this.persist.key && this.persist.storage) {
+      try {
+        const raw = this.persist.storage.getItem(this.persist.key);
+        if (raw) {
+          const deserialize = this.persist.deserialize || JSON.parse;
+          const restored = deserialize(raw);
+          if (restored && typeof restored === 'object') {
+            this.state = { ...this.state, ...restored };
+          }
+        }
+      } catch (_) {
+        // ignore persistence errors
+      }
+    }
+  }
+
+  getState = () => this.state;
+
+  setState = (partial, replace = false) => {
+    const prevState = this.state;
+    const nextPartial =
+      typeof partial === 'function' ? partial(prevState) : partial || {};
+
+    const nextState = replace
+      ? { ...(nextPartial || {}) }
+      : { ...prevState, ...(nextPartial || {}) };
+
+    // No change, avoid notifying
+    if (nextState === prevState) return;
+
+    this.state = nextState;
+
+    // Persist if enabled
+    if (this.persist && this.persist.key && this.persist.storage) {
+      try {
+        const serialize = this.persist.serialize || JSON.stringify;
+        this.persist.storage.setItem(this.persist.key, serialize(this.state));
+      } catch (_) {
+        // ignore persistence errors
+      }
+    }
+
+    // Notify subscribers
+    for (const listener of this.listeners) {
+      try {
+        listener(this.state, prevState);
+      } catch (_) {
+        // ignore listener errors
+      }
+    }
+  };
+
+  subscribe = (listener) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  subscribeWithSelector = (selector, listener, equalityFn = this.equals) => {
+    let prevSelected = selector(this.state);
+
+    const interceptor = (state) => {
+      const nextSelected = selector(state);
+      if (!equalityFn(prevSelected, nextSelected)) {
+        const prev = prevSelected;
+        prevSelected = nextSelected;
+        listener(nextSelected, prev);
+      }
+    };
+
+    // Immediately notify with current selection
+    try {
+      listener(prevSelected, prevSelected);
+    } catch (_) {}
+
+    return this.subscribe(interceptor);
+  };
+
+  destroy = () => {
+    this.listeners.clear();
+  };
+
+  // Back-compat with previous simple key/value API
+  setItem = (key, value) => {
+    this.setState({ [key]: value });
+  };
+
+  getItem = (key) => {
+    return Object.prototype.hasOwnProperty.call(this.state, key)
+      ? this.state[key]
+      : null;
+  };
+
+  removeItem = (key) => {
+    if (!Object.prototype.hasOwnProperty.call(this.state, key)) return;
+    const { [key]: _removed, ...rest } = this.state;
+    this.setState(rest, true);
+  };
+
+  clear = () => {
+    this.setState({}, true);
+  };
+}
+
+// Helper to create a Zustand-like store via an initializer
+// Usage:
+// const store = createStore((set, get) => ({
+//   count: 0,
+//   inc: () => set((s) => ({ count: s.count + 1 })),
+// }));
+function createStore(initializer, options = {}) {
+  const storage = new Storage({}, options);
+
+  const set = (partial, replace = false) => storage.setState(partial, replace);
+  const get = () => storage.getState();
+
+  const api = {
+    setState: set,
+    getState: get,
+    subscribe: storage.subscribe,
+    subscribeWithSelector: storage.subscribeWithSelector,
+    destroy: storage.destroy,
+  };
+
+  // Initialize state from initializer
+  const initialState = initializer(set, get, api);
+  if (initialState && typeof initialState === 'object') {
+    storage.setState(initialState, true);
+  }
+
+  return api;
+}
+
+Security.Storage = Storage;
+Security.createStore = createStore;
+
 module.exports = {
   Security,
   Validator,
   AuthSystem,
   FileUploadSecurity,
+  Storage,
 };
 
 module.exports = Security;
