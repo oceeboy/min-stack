@@ -1,0 +1,30 @@
+{
+  "name": "min-fullstack",
+  "version": "1.0.0",
+  "description": "Experimental Self-contained full-stack JavaScript framework with WebSockets, Security, and Monitoring this project has not yet been deployed it works locally as intended for development purposes as ongoing work will be done to enhance deployment features",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node dev.js",
+    "build": "node build.js",
+    "deploy": "node deploy.js",
+    "deploy:cpanel": "node deploy.js cpanel",
+    "deploy:zip": "node deploy.js zip",
+    "compile:ts": "node -e \"const TypeScript = require('./core/typescript'); const compiler = new TypeScript(); compiler.compileDirectory('./src', './dist');\"",
+    "ts:compile": "node compile-ts.js",
+    "ts:watch": "node -e \"const TypeScript = require('./core/typescript'); const compiler = new TypeScript(); compiler.watch('./src', './dist');\"",
+    "test": "node test.js",
+    "prod": "NODE_ENV=production node server.js"
+  },
+  "keywords": [
+    "fullstack",
+    "javascript",
+    "framework",
+    "self-contained"
+  ],
+  "author": "Oceeboi",
+  "license": "MIT",
+  "engines": {
+    "node": ">=14.0.0"
+  }
+}

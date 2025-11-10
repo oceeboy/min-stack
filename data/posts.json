@@ -1,0 +1,16 @@
+[
+  {
+    "title": "Sample Post",
+    "body": "This is a sample post body.",
+    "_created": "2025-11-08T18:41:55.482Z",
+    "_id": "mhqmskyipnf74bao459",
+    "_updated": "2025-11-08T18:41:55.482Z"
+  },
+  {
+    "title": "Test Post",
+    "body": "This is a test post created by the test script.",
+    "_id": "mhqo8rmctooop5trion",
+    "_created": "2025-11-08T19:22:30.228Z",
+    "_updated": "2025-11-08T19:22:30.228Z"
+  }
+]
