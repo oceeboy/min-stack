@@ -18,7 +18,7 @@ if (!process.env.JWT_SECRET) {
   console.warn(
     '[WARN] JWT_SECRET not set. Using ephemeral dev secret. Set JWT_SECRET in your environment for production.',
   );
-  process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
+  process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex'); // on any restart it changes so you can't rely on it JWT might return invalid signature because of this
 }
 
 const JWT_SECRET = process.env.JWT_SECRET || 'default_dev_secret';
