@@ -423,57 +423,64 @@ router.get('/api/report', (req, res) => {
 
 // Authentication endpoints demo
 router.post('/api/auth/login', (req, res) => {
-  const { username, password } = req.body;
+  const { username, password } = req.body || {};
 
-  // Simple demo auth (replace with real user lookup)
   if (username === 'admin' && password === 'password') {
-    // const token = security.generateToken({ username, role: 'admin' });
-
-    const user = { _id: '123', username: 'admin', email: 'admin@example.com' };
-
-    const token = jwt.sign(
-      { uid: '123' },
-
-      { expiresIn: '2h', issuer: 'minfs', audience: 'web' },
-    );
-
+    const user = {
+      _id: '123',
+      username: 'admin',
+      email: 'admin@example.com',
+      role: 'admin',
+    };
+    let token;
+    try {
+      token = jwt.sign(
+        { uid: user._id, role: user.role },
+        { expiresIn: '2h', issuer: 'minfs', audience: 'web' },
+      );
+    } catch (e) {
+      console.error('[JWT Sign Error]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Token generation failed' }));
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ token, user }));
-  } else {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Invalid credentials' }));
+    return res.end(JSON.stringify({ token, user }));
   }
+
+  res.writeHead(401, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Invalid credentials' }));
 });
 
+// the /api/auth/verify route
 router.get('/api/auth/verify', (req, res) => {
-  const token = req.headers.authorization?.replace('Bearer ', '');
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+
   if (!token) {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ valid: false, error: 'No token provided' }));
-    return;
-  }
-  // const payload = security.verifyToken(token);
-
-  const payload = jwt.verify(token, {
-    algorithms: ['HS512'],
-    issuer: 'minfs',
-    audience: 'web',
-    clockTolerance: 5,
-  });
-
-  // const payload = jwt.verifyToken(token);
-  if (!payload) {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ valid: false, error: 'Invalid token' }));
-    return;
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ valid: false, error: 'Missing token' }));
   }
 
-  if (payload) {
+  try {
+    const payload = jwt.verify(token, {
+      algorithms: ['HS512'],
+      issuer: 'minfs',
+      audience: 'web',
+      clockTolerance: 5,
+    });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ valid: true, user: payload }));
-  } else {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ valid: false }));
+    return res.end(JSON.stringify({ valid: true, user: payload }));
+  } catch (e) {
+    const status = e.name === 'TokenExpiredError' ? 401 : 400;
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        valid: false,
+        error: e.message,
+        expiredAt: e.expiredAt || null,
+        notBefore: e.date || null,
+      }),
+    );
   }
 });
 

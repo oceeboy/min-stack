@@ -274,13 +274,7 @@ class JWT {
      *
      */
 
-    // if (!ok) throw new JsonWebTokenError('invalid signature'); // signature verification failed will use in production
-
-    if (!ok) {
-      // Handle signature verification failure
-      console.error('Signature verification failed');
-      return null;
-    }
+    if (!ok) throw new JsonWebTokenError('invalid signature'); // signature verification failed will use in production
 
     const now = Math.floor(clockTimestamp || Date.now() / 1000);
     validateRegisteredClaims(
